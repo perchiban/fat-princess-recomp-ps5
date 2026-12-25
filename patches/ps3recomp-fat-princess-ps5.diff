@@ -1,0 +1,284 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 4ec4776..76f20de 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1565,7 +1565,7 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+  * the image id its lifted functions were registered under. The MFC GET path
+  * marks that overlay resident in the streaming context; dispatch retries a
+  * primary-image miss against the resident overlay's registry. */
+-typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; uint32_t span; } spu_ovl_src;
++typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; uint32_t span; uint32_t load_lsa; } spu_ovl_src;
+ /* 6 FMOD codec/DSP overlays + up to 89 WWS job-code modules (all stream into
+  * the same job code buffer at LS 0x4000, dispatched by content signature). */
+ #define SPU_OVL_SRC_MAX 128
+@@ -1680,10 +1680,30 @@ void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
+         s_ovl_src[s_ovl_src_count].image_id = image_id;
+         memcpy(s_ovl_src[s_ovl_src_count].sig, sig, 16);
+         s_ovl_src[s_ovl_src_count].has_sig = 1;
++        s_ovl_src[s_ovl_src_count].span = 0;
++        s_ovl_src[s_ovl_src_count].load_lsa = 0;
+         s_ovl_src_count++;
+     }
+ }
+ 
++/* Register a sizeable runtime-streamed code image by its first 16 bytes and the
++ * local-store address it is loaded to, so multiple streamed plugin bodies can
++ * be dispached through their lifted absolute-address functions. */
++void spu_overlay_register_sig_region(const uint8_t sig[16], uint32_t load_lsa,
++                                     uint32_t span, int image_id)
++{
++    if (!sig || !span || span > SPU_LS_SIZE || load_lsa >= SPU_LS_SIZE ||
++        span > SPU_LS_SIZE - load_lsa || s_ovl_src_count >= SPU_OVL_SRC_MAX)
++        return;
++    spu_ovl_src* o = &s_ovl_src[s_ovl_src_count++];
++    o->src_ea = 0;
++    o->image_id = image_id;
++    memcpy(o->sig, sig, 16);
++    o->has_sig = 1;
++    o->span = span;
++    o->load_lsa = load_lsa;
++}
++
+ /* Called from the MFC GET path after the copy: ls points at the JUST-COPIED
+  * bytes. EA match first (exact, cheap), then content signature for sizeable
+  * chunks (overlay bodies are >= 0x500 bytes). */
+@@ -1757,6 +1777,7 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
+         if (hit) {
+             if (o->span) {
+                 if (lsa + o->span > SPU_LS_SIZE) return;
++                if (o->load_lsa && lsa != o->load_lsa) continue;
+                 for (unsigned slot = 0; slot < 4; ++slot) {
+                     if (ctx->resident_code[slot].image_id && ctx->resident_code[slot].lsa != lsa)
+                         continue;
+@@ -1887,16 +1908,17 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
+      * woken). Honour the first call, halt on the rest. Each task runs on its own
+      * host thread, so a thread-local count is per task. */
+     static _Thread_local int s_exit_seen = 0;
+-    if (num == 0 && ctx->image_id == 22 && !getenv("YDKJ_CRI_EXIT_HALT")) {
++    if (num == 0 &&
++        ctx->image_id == 22 && getenv("YDKJ_CRI_EXIT_RET") && !getenv("YDKJ_CRI_EXIT_HALT")) {
++        /* Opt-in YDKJ cri_mpv bootstrap special case only: its bootstrap calls
++         * EXIT once and expects it to return. Image ids are per-title; other
++         * titles with an image 22 (Fat Princess) exit normally and must halt. */
+         if (s_exit_seen++ == 0) { ctx->gpr[3]._u32[0] = 0; return; }   /* bootstrap */
+         { static int _n = 0; if (_n++ < 8)
+             fprintf(stderr, "[spu] cri task EXIT #%d -- halting (was spinning)\n",
+                     s_exit_seen); }
+-        ctx->status = SPU_STATUS_STOPPED_BY_STOP;
+-        spu_halt(ctx);
+-        return;
+     }
+-    if (num == 0 && (ctx->image_id != 22 || getenv("YDKJ_CRI_EXIT_HALT"))) {
++    if (num == 0) {
+         ctx->status = SPU_STATUS_STOPPED_BY_STOP;
+         spu_halt(ctx);          /* longjmp out to spu_run_with_halt; post-run writes exit code */
+         return;
+diff --git a/runtime/spu/spu_lifted_job.h b/runtime/spu/spu_lifted_job.h
+index 1b8325b..05e0731 100644
+--- a/runtime/spu/spu_lifted_job.h
++++ b/runtime/spu/spu_lifted_job.h
+@@ -223,16 +223,6 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
+             ctx.gpr[3]._u32[2] = r3_override[2];   /* queue/lock EA            */
+             ctx.gpr[3]._u32[3] = r3_override[3];
+             if (!ctx.gpr[3]._u32[1]) ctx.gpr[3]._u32[1] = args_ea;
+-        } else if (image_id == 22) {
+-            /* cri_mpv leaf (func_00003E68) gate is `rotmai(r3.word0, 112) == 64`
+-             * = an ARITHMETIC RIGHT-SHIFT BY 16 then ceqi 64, i.e. it wants
+-             * (r3.word0 >> 16) == 0x40  ->  r3.word0 = 0x0040xxxx (0x40 in bits
+-             * 16-23, low 16 = DMA tag). If it matches it takes the REAL decode
+-             * path (func_00003ED8, which DMAs the video job); else it halts
+-             * (func_00003ED0). NOTE: r3.word0 = 0x40 (my earlier misread) shifts
+-             * to 0 and FAILS the gate -> no decode, no DMA. Use 0x00400000. */
+-            ctx.gpr[3]._u32[0] = 0x00400000u;   /* >>16 == 64 -> cri real decode path */
+-            ctx.gpr[3]._u32[1] = args_ea;       /* eaContext -> r3.word1 */
+         } else if (taskset_ctx) {
+             /* Generic SPURS task (RPCS3 spursTasksetStartTask): r3 = the task's
+              * 16-byte CellSpursTaskArgument (TaskInfo.args, DMA'd to LS 0x2780 by
+@@ -241,6 +231,13 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
+             ctx.gpr[3]._u32[1] = _LB(0x2784);
+             ctx.gpr[3]._u32[2] = _LB(0x2788);
+             ctx.gpr[3]._u32[3] = _LB(0x278C);
++        } else if (image_id == 22) {
++            /* YDKJ cri_mpv leaf: its gate is (r3.word0 >> 16) == 0x40, so pass
++             * that marker for a standalone cri dispatch without a taskset context.
++             * Never do this once a real SpursTasksetContext exists (image ids are
++             * per-title and 22 is not always the cri task). */
++            ctx.gpr[3]._u32[0] = 0x00400000u;
++            ctx.gpr[3]._u32[1] = args_ea;
+         } else {
+             ctx.gpr[3]._u32[0] = 0x00400000u;   /* 0x40 marker (>>16==64), DMA tag 0 */
+             ctx.gpr[3]._u32[1] = args_ea;       /* eaContext -> r3.word1 */
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index 42e47da..b0eaa2e 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -559,7 +559,7 @@ static void spu_async_run_inner(spu_async_job* j)
+      * back to a fresh per-dispatch LS when disabled / no taskset. */
+     spu_ts_ls_slot* ts_slot = NULL;
+     int did_load = 0;           /* whether THIS dispatch (re)loaded the image */
+-    if (spu_persist_ls_enabled() && j->taskset_ea && j->image_id != 22)
++    if (spu_persist_ls_enabled() && j->taskset_ea)
+         ts_slot = ts_ls_get(j->taskset_ea, j->taskid);
+     uint8_t* ls;
+     if (ts_slot) {
+@@ -640,7 +640,7 @@ static void spu_async_run_inner(spu_async_job* j)
+              * trampoline (LS 0xA70, intercepted in spu_channels.c) + the task
+              * descriptor @0x2FB0. Adopted from JonathanDC64/ps3recomp (aaea4158).
+              * Gate: default on for image 22 unless YDKJ_NO_CRI_CTX. */
+-            if (j->image_id == 22 && !getenv("YDKJ_NO_CRI_CTX")) {
++            if (j->image_id == 22 && getenv("YDKJ_CRI_CTX") && !getenv("YDKJ_NO_CRI_CTX")) {
+                 extern uint64_t spurs_pm_build_context(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t);
+                 extern uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
+                 #define LSBE32(o,v) do{uint32_t _v=(v);ls[(o)+0]=(uint8_t)(_v>>24);ls[(o)+1]=(uint8_t)(_v>>16);ls[(o)+2]=(uint8_t)(_v>>8);ls[(o)+3]=(uint8_t)_v;}while(0)
+@@ -744,7 +744,7 @@ static void spu_async_run_inner(spu_async_job* j)
+              * Planting it makes the mixer read the real FMOD control block
+              * (0x0094F5xx) and the EventFlag handshake completes. Default ON;
+              * LBP_NO_TASKSET restores the old direct-dispatch for comparison. */
+-            if (j->image_id != 22 && !getenv("LBP_NO_TASKSET")) {
++            if (!getenv("LBP_NO_TASKSET")) {
+                 extern uint64_t spurs_pm_build_context(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t);
+                 /* Use the taskset+taskid captured for THIS job at dispatch (not the
+                  * globals, which the next CreateTask clobbers -- the race that made
+diff --git a/runtime/syscalls/sys_cond.c b/runtime/syscalls/sys_cond.c
+index a3815b1..56c878e 100644
+--- a/runtime/syscalls/sys_cond.c
++++ b/runtime/syscalls/sys_cond.c
+@@ -22,6 +22,7 @@ static uint32_t cond_guest_be32(uint32_t ea)
+ struct sys_cond_waiter {
+     struct sys_cond_waiter* next;
+     int signalled;
++    uint64_t tid;
+ };
+ 
+ sys_cond_info g_sys_conds[SYS_COND_MAX];
+@@ -196,7 +197,7 @@ int64_t sys_cond_wait(ppu_context* ctx)
+     if (m->owner_tid != ctx->thread_id || m->lock_count <= 0) {
+         cond_unlock(c); return (int32_t)CELL_EPERM;
+     }
+-    struct sys_cond_waiter waiter = {NULL, 0};
++    struct sys_cond_waiter waiter = {NULL, 0, ctx->thread_id};
+     struct sys_cond_waiter** tail = &c->waiters;
+     while (*tail) tail = &(*tail)->next;
+     *tail = &waiter;
+@@ -283,6 +284,25 @@ int64_t sys_cond_signal_all(ppu_context* ctx) { return signal_cond(LV2_ARG_U32(c
+ /* Preserve upstream's current broadcast fallback for signal_to. */
+ int64_t sys_cond_signal_to(ppu_context* ctx) { return signal_cond(LV2_ARG_U32(ctx, 0), 1); }
+ 
++/* ---------------------------------------------------------------------------
++ * Diagnostic dump
++ * -----------------------------------------------------------------------*/
++void sys_cond_dump_state(void)
++{
++    int shown = 0;
++    for (unsigned i = 0; i < SYS_COND_MAX; ++i) {
++        sys_cond_info* c = &g_sys_conds[i];
++        if (!c->active || !c->waiters) continue;
++        if (!shown) { fprintf(stderr, "[thread-dump] condition waiters:\n"); shown = 1; }
++        char name[9]; memcpy(name, c->name, 8); name[8] = 0;
++        fprintf(stderr, "[cond] id=%u mutex=%u name='%s' waiters=", i + 1, c->mutex_id, name);
++        for (struct sys_cond_waiter* w = c->waiters; w; w = w->next)
++            fprintf(stderr, "%llu%s", (unsigned long long)w->tid, w->next ? "," : "");
++        fprintf(stderr, "\n");
++    }
++    if (!shown) fprintf(stderr, "[thread-dump] no condition waiters\n");
++}
++
+ void sys_cond_init(lv2_syscall_table* tbl)
+ {
+     /* Static storage starts empty. Registration must not memset live locks. */
+diff --git a/runtime/syscalls/sys_cond.h b/runtime/syscalls/sys_cond.h
+index f32f1c2..12e360b 100644
+--- a/runtime/syscalls/sys_cond.h
++++ b/runtime/syscalls/sys_cond.h
+@@ -60,6 +60,9 @@ int64_t sys_cond_signal_to(ppu_context* ctx);
+ /* Registration */
+ void sys_cond_init(lv2_syscall_table* tbl);
+ 
++/* Diagnostic: list active conditions with waiting guest thread ids. */
++void sys_cond_dump_state(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/runtime/syscalls/sys_mutex.c b/runtime/syscalls/sys_mutex.c
+index 2e760ea..3918ee4 100644
+--- a/runtime/syscalls/sys_mutex.c
++++ b/runtime/syscalls/sys_mutex.c
+@@ -185,13 +185,23 @@ int64_t sys_mutex_lock(ppu_context* ctx)
+         return (int64_t)(int32_t)CELL_ESRCH;
+ 
+     sys_mutex_info* m = &g_sys_mutexes[mutex_id - 1];
+-    if (!m->active)
++    if (!m->active) {
++        static int seen_esrch = 0;
++        if (seen_esrch++ < 8)
++            fprintf(stderr, "[mutex-invalid] tid=%llu mutex=%u active=0 lr=0x%08X\n",
++                    (unsigned long long)ctx->thread_id, mutex_id, (uint32_t)ctx->lr);
+         return (int64_t)(int32_t)CELL_ESRCH;
++    }
+ 
+     uint64_t caller_tid = ctx->thread_id;
+ 
+     /* Check for deadlock on non-recursive mutex */
+     if (!m->recursive && m->owner_tid == caller_tid && m->lock_count > 0) {
++        static int seen_deadlk = 0;
++        if (seen_deadlk++ < 8)
++            fprintf(stderr, "[mutex-deadlock] tid=%llu mutex=%u recursive=%d count=%d lr=0x%08X\n",
++                    (unsigned long long)caller_tid, mutex_id, m->recursive,
++                    m->lock_count, (uint32_t)ctx->lr);
+         return (int64_t)(int32_t)CELL_EDEADLK;
+     }
+ 
+@@ -342,6 +352,26 @@ int64_t sys_mutex_unlock(ppu_context* ctx)
+     return CELL_OK;
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * Diagnostic dump
++ * -----------------------------------------------------------------------*/
++void sys_mutex_dump_state(void)
++{
++    int shown = 0;
++    for (int i = 0; i < SYS_MUTEX_MAX; i++) {
++        sys_mutex_info* m = &g_sys_mutexes[i];
++        if (!m->active) continue;
++        if (m->owner_tid || m->lock_count) {
++            if (!shown) { fprintf(stderr, "[thread-dump] locked mutexes:\n"); shown = 1; }
++            char name[9]; memcpy(name, m->name, 8); name[8] = 0;
++            fprintf(stderr, "[mutex] id=%d owner_tid=%llu count=%d recursive=%d proto=%u name='%s'\n",
++                    i + 1, (unsigned long long)m->owner_tid, m->lock_count,
++                    m->recursive, m->protocol, name);
++        }
++    }
++    if (!shown) fprintf(stderr, "[thread-dump] no locked mutexes\n");
++}
++
+ /* ---------------------------------------------------------------------------
+  * Registration
+  * -----------------------------------------------------------------------*/
+diff --git a/runtime/syscalls/sys_mutex.h b/runtime/syscalls/sys_mutex.h
+index bfe849d..d6f7f93 100644
+--- a/runtime/syscalls/sys_mutex.h
++++ b/runtime/syscalls/sys_mutex.h
+@@ -84,6 +84,9 @@ int64_t sys_mutex_unlock(ppu_context* ctx);
+ /* Registration */
+ void sys_mutex_init(lv2_syscall_table* tbl);
+ 
++/* Diagnostic: list active mutexes with their owner thread ids. */
++void sys_mutex_dump_state(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/tools/build_spu_workloads.py b/tools/build_spu_workloads.py
+index e506810..1be6930 100644
+--- a/tools/build_spu_workloads.py
++++ b/tools/build_spu_workloads.py
+@@ -158,6 +158,7 @@ def main():
+         if not args.skip_lift and (args.relift or not os.path.exists(srcc)):
+             os.makedirs(outdir, exist_ok=True)
+             cmd = [sys.executable, args.lifter, e, "--auto-functions", e,
++                   "--return-entries",
+                    "--symbol-prefix", prefix, "-o", outdir]
+             if img in extra_funcs:
+                 cmd += ["--extra-funcs", extra_funcs[img]]

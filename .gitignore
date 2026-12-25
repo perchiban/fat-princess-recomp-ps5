@@ -1,0 +1,31 @@
+# Local game material and every binary-derived artifact stay private.
+/private/
+/reports/
+/build/
+/third_party/
+/raps/
+/gamedata/
+__pycache__/
+*.pyc
+*.rap
+*.RAP
+*.pkg
+*.iso
+*.bin
+*.BIN
+*.elf
+*.self
+*.sprx
+*.edat
+*.rifkey
+*.zip
+*.7z
+dist/
+
+# PS5 port local toolchains and generated outputs
+/tools/src/
+/tools/ps5/
+/tools/prefix/
+/tools/cache/
+*.log
+private/lift/
